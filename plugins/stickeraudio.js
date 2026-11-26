@@ -17,8 +17,9 @@ if (!fs.existsSync(TEMP_DIR)) fs.mkdirSync(TEMP_DIR, { recursive: true });
 
 const STICKER_PACK_NAME = '𝑺𝒊𝒓𝒊𝒖𝒔𝑩𝒐𝒕';
 const STICKER_AUTHOR = '';
+const MAX_VIDEO_SEC = 6; // Máximo estable para animación WebP en WhatsApp
 
-// Memoria temporal para combinar un audio + imagen estática (.saudio fijar)
+// Memoria temporal para combinar un audio + foto/video (.saudio fijar)
 const pendingAudios = new Map();
 
 // 🔧 PARCHE EN MEMORIA PARA BAILEYS v6.7.x (Agrega campos nativos de Sound Stickers 2026)
@@ -164,15 +165,18 @@ async function probeMedia(filePath) {
     const duration = parseFloat(parsed.format?.duration || '0') || 0;
     return { hasAudio, duration };
   } catch {
-    return { hasAudio: true, duration: 5 };
+    return { hasAudio: true, duration: 6 };
   }
 }
 
-async function buildAnimatedWebp(inputPath, outputPath, maxSec = 5) {
+async function buildAnimatedWebp(inputPath, outputPath, maxSec = MAX_VIDEO_SEC) {
+  // Ajusta resolución/fps progresivamente para que los 6s quepan bajo el límite de ~500KB de WhatsApp
   const presets = [
-    { size: 320, fps: 12, q: 55 },
-    { size: 240, fps: 10, q: 48 },
-    { size: 240, fps: 8, q: 38 }
+    { size: 320, fps: 12, q: 52 },
+    { size: 256, fps: 10, q: 45 },
+    { size: 240, fps: 9, q: 38 },
+    { size: 200, fps: 8, q: 30 },
+    { size: 180, fps: 7, q: 25 }
   ];
 
   for (const p of presets) {
@@ -186,13 +190,13 @@ async function buildAnimatedWebp(inputPath, outputPath, maxSec = 5) {
       '-loop', '0',
       '-an',
       outputPath
-    ], { timeout: 60000 });
+    ], { timeout: 90000 });
 
     if (fs.existsSync(outputPath) && fs.statSync(outputPath).size <= 490 * 1024) {
       return p.size;
     }
   }
-  return 240;
+  return 180;
 }
 
 async function buildStaticWebp(inputPath, outputPath) {
@@ -208,10 +212,10 @@ async function buildStaticWebp(inputPath, outputPath) {
   return 512;
 }
 
-async function extractOggOpus(inputPath, outputPath, maxSec = 5) {
+// 🎵 Extrae el audio COMPLETO sin recortarlo a 6 segundos
+async function extractFullOggOpus(inputPath, outputPath) {
   await execFileAsync('ffmpeg', [
     '-y', '-i', inputPath,
-    '-t', String(maxSec),
     '-vn', '-map', '0:a:0',
     '-af', 'aresample=async=1:first_pts=0',
     '-c:a', 'libopus',
@@ -220,14 +224,14 @@ async function extractOggOpus(inputPath, outputPath, maxSec = 5) {
     '-ac', '1',
     '-f', 'ogg',
     outputPath
-  ], { timeout: 60000 });
+  ], { timeout: 120000 });
 }
 
 module.exports = {
   name: 'saudio',
   aliases: ['stickeraudio', 'sa', 'sconaudio'],
   category: 'convertidores',
-  desc: 'Convierte un video (o foto + audio) en un sticker nativo con audio de WhatsApp',
+  desc: 'Convierte un video (animación 6s + audio completo) o foto + audio en sticker nativo con sonido',
 
   execute: async ({ sock, msg, remoteJid, sender, args, reply }) => {
     const tempFiles = [];
@@ -242,7 +246,7 @@ module.exports = {
       const targetMsg = getQuotedMessage(msg) || unwrapMessage(msg.message);
       const info = getMediaInfo(targetMsg);
 
-      // 🎙️ MODO OPCIONAL: Fijar un audio para pegárselo luego a una foto (.saudio fijar)
+      // 🎙️ MODO OPCIONAL: Fijar un audio completo para pegárselo a una foto o video (.saudio fijar)
       if (isFijar) {
         if (!info || (info.kind !== 'audio' && info.kind !== 'video')) {
           return reply('❌ Responde a una nota de voz, audio o video con *.saudio fijar*.');
@@ -257,7 +261,7 @@ module.exports = {
         const probe = await probeMedia(rawIn);
         if (!probe.hasAudio) return reply('❌ Ese archivo no contiene audio.');
 
-        await extractOggOpus(rawIn, oggOut, 10);
+        await extractFullOggOpus(rawIn, oggOut);
         const outProbe = await probeMedia(oggOut);
 
         const prev = pendingAudios.get(sender);
@@ -265,25 +269,25 @@ module.exports = {
           try { fs.unlinkSync(prev.path); } catch {}
         }
 
+        const fullSeconds = Math.max(1, Math.round(outProbe.duration || 1));
         pendingAudios.set(sender, {
           path: oggOut,
-          seconds: Math.max(1, Math.min(10, Math.round(outProbe.duration || 5))),
+          seconds: fullSeconds,
           expiresAt: Date.now() + 2 * 60 * 1000
         });
 
-        return reply('🎙️ *Audio fijado (máx 10s).* Ahora responde a una *imagen* o *video* con *.saudio* para crear el sticker con ese sonido.');
+        return reply(`🎙️ *Audio completo fijado (${fullSeconds}s).* Ahora responde a una *imagen* o *video* con *.saudio* para unirlos.`);
       }
 
       if (!info || (info.kind !== 'video' && info.kind !== 'image')) {
         return reply(
           `🔊 *STICKER NATIVO CON AUDIO* 🔊\n\n` +
-          `📹 *Desde un video:*\nEnvía o responde a un video con *.saudio* (se recorta a máx. 5 seg con su audio original).\n\n` +
-          `🖼️ *Desde una foto + audio:*\n1. Responde a un audio con *.saudio fijar*\n2. Responde a una foto con *.saudio*\n\n` +
-          `🧪 _Si en tu versión de WhatsApp no aparece el ícono de volumen, prueba con *.saudio wrap*._`
+          `📹 *Desde un video:*\nEnvía o responde a un video con *.saudio* (animación de hasta 6s en bucle + audio completo).\n\n` +
+          `🖼️ *Desde una foto/video + audio aparte:*\n1. Responde a un audio con *.saudio fijar*\n2. Responde a una foto o video con *.saudio*`
         );
       }
 
-      // Verificar si el usuario tiene un audio fijado vigente
+      // Revisar si el usuario tiene un audio fijado vigente
       let pending = pendingAudios.get(sender);
       if (pending && (Date.now() > pending.expiresAt || !fs.existsSync(pending.path))) {
         pendingAudios.delete(sender);
@@ -304,17 +308,17 @@ module.exports = {
       fs.writeFileSync(inputPath, mediaBuffer);
 
       let audioBuffer = null;
-      let audioSeconds = 5;
+      let audioSeconds = 6;
       let isAnimated = false;
       let dim = 512;
 
       if (info.kind === 'video') {
         isAnimated = true;
-        const maxSec = 5; // Límite oficial de WhatsApp para video-stickers con sonido
 
         if (pending) {
+          // Usa la duración COMPLETA del audio fijado, sin recortarlo a 6s
           audioBuffer = fs.readFileSync(pending.path);
-          audioSeconds = Math.min(maxSec, pending.seconds);
+          audioSeconds = pending.seconds;
           try { fs.unlinkSync(pending.path); } catch {}
           pendingAudios.delete(sender);
         } else {
@@ -322,15 +326,16 @@ module.exports = {
           if (!probe.hasAudio) {
             return reply('❌ Ese video no tiene sonido. Usa uno con audio o fija uno primero con *.saudio fijar*.');
           }
-          await extractOggOpus(inputPath, audioOgg, maxSec);
+          // Extrae toda la música/audio del video sin cortar
+          await extractFullOggOpus(inputPath, audioOgg);
           audioBuffer = fs.readFileSync(audioOgg);
           const audProbe = await probeMedia(audioOgg);
-          audioSeconds = Math.max(1, Math.min(maxSec, Math.round(audProbe.duration || maxSec)));
+          audioSeconds = Math.max(1, Math.round(audProbe.duration || 1));
         }
 
-        dim = await buildAnimatedWebp(inputPath, rawWebp, maxSec);
+        // Recorta únicamente el video animado a 6 segundos (en bucle)
+        dim = await buildAnimatedWebp(inputPath, rawWebp, MAX_VIDEO_SEC);
       } else {
-        // Imagen estática + audio fijado (hasta 10 seg)
         if (!pending) {
           return reply('❌ Una foto no tiene sonido. Responde primero a una nota de voz con *.saudio fijar* y luego a esta foto con *.saudio*.');
         }
@@ -347,7 +352,7 @@ module.exports = {
       await execFileAsync('webpmux', ['-set', 'exif', exifPath, rawWebp, '-o', finalWebp]);
       const webpBuffer = fs.readFileSync(finalWebp);
 
-      // ☁️ Subir ambos archivos (WebP + OGG Opus) a los servidores de WhatsApp
+      // ☁️ Subir ambos archivos (WebP de 6s + Audio OGG completo) a WhatsApp
       const [stickerUpload, audioUpload] = await Promise.all([
         prepareWAMessageMedia({ sticker: webpBuffer }, { upload: sock.waUploadToServer }),
         prepareWAMessageMedia(
@@ -373,7 +378,7 @@ module.exports = {
         isAiSticker: false,
         isLottie: false,
         stickerSentTs: Date.now(),
-        audioMessage: audioMsgObj // Campo 26 nativo de WhatsApp
+        audioMessage: audioMsgObj
       };
 
       const payload = useWrapper
